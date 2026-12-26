@@ -77,8 +77,8 @@ python3 scripts/crop_and_verify.py proofread \
   --crops-dir archive/kirpintilar/img/582 \
   --html-out data/derived/proofread/582.html
 
-# B. Opsiyonel d1.2-ultra triyaj (sıfır ek bağımlılık; LIQUID_API_KEY gerekli)
-export LIQUID_API_KEY="liquid_..."
+# B. Opsiyonel karar modeli triyajı (sıfır ek bağımlılık; LIQUID_API_KEY ya da NACE_API_KEY gerekli)
+export LIQUID_API_KEY="liquid_..."   # veya: export NACE_API_KEY="nace_sk_..." --saglayici nace --model drex-max-v2.5
 python3 scripts/verify_d1.py calibrate \
   --image archive/kirpintilar/img/582/nfs582-ornek-s1.jpg \
   --true-reading "ابراهیم بن محمد (İbrahim bin Mehmed)" \
