@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Devlet Arşivleri Soy Kütüğü Becerisi — İsteğe Bağlı Decision Model (d1.2-ultra) Doğrulama Aracı
-===============================================================================================
-Liquid AI `d1.2-ultra` karar modeli (`https://api.liquid.ai/decisions/v1/systemone`, yalnızca
-girdi tokenı ücretli, çıktı ücretsiz) ile sıfır harici bağımlılıkla (yalnızca Python stdlib):
+Devlet Arşivleri Soy Kütüğü Becerisi — İsteğe Bağlı Decision Model Doğrulama Aracı
+===================================================================================
+System One uyumlu karar modeli (Liquid AI `d1.2-ultra` ya da Nace Drex `drex-max-v2.5`;
+yalnızca girdi tokenı ücretli, çıktı ücretsiz) ile sıfır harici bağımlılıkla (yalnızca Python stdlib):
 
   1) `calibrate` : Herhangi bir kırpıntıda Doğru vs. Yanlış okuma A/B (yes-bias) testi yapar.
   2) `crops`     : Koordinat CSV + kırpıntı görsellerini artımlı (`--only-new`) doğrular;
@@ -17,7 +17,8 @@ Saha Kalibrasyon Kuralları (Yerleşik):
   - El yazısı Doğu Arapça yaş rakamları (`٢/٣/٤/٥/٦`) karar modellerinde güvenilmezdir;
     `etiket == "yas"` kırpıntılarında rakam okutulmaz, yalnızca `bos_mu` ve `okunabilirlik`
     denetlenir (rakam teyidi `crop --zoom 2.5 --nearest` + büyük VLM / insan gözüyle yapılır).
-  - API anahtarı asla koda yazılmaz; ortam değişkeninden (`LIQUID_API_KEY`) okunur.
+  - API anahtarı asla koda yazılmaz; ortam değişkeninden (`LIQUID_API_KEY` ya da `NACE_API_KEY`) okunur.
+  - Sağlayıcı `--saglayici liquid|nace|auto` ile seçilir (auto: hangi anahtar tanımlıysa o).
   - Her alt komut `--dry-run` ile API çağırmadan kesin token/maliyet tahmini basar.
 """
 from __future__ import annotations
@@ -38,8 +39,21 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-API_URL = "https://api.liquid.ai/decisions/v1/systemone"
-PRICE_PER_1M = {"d1.2-ultra": 0.042, "d1.2": 0.020}
+SAGLAYICILAR = {
+    "liquid": {
+        "url": "https://api.liquid.ai/decisions/v1/systemone",
+        "env": "LIQUID_API_KEY",
+        "modeller": ("d1.2-ultra", "d1.2"),
+        "varsayilan": "d1.2-ultra",
+    },
+    "nace": {
+        "url": "https://console.nace.ai/v1/systemone",
+        "env": "NACE_API_KEY",
+        "modeller": ("drex-max-v2.5", "drex-max-v2", "drex-latest"),
+        "varsayilan": "drex-max-v2.5",
+    },
+}
+PRICE_PER_1M = {"d1.2-ultra": 0.042, "d1.2": 0.020, "drex-max-v2.5": 0.035, "drex-max-v2": 0.035, "drex-latest": 0.035}
 
 EQUIV_NAMES = {
     "mehmet": "mehmed",
@@ -104,19 +118,51 @@ def image_data_url(path: Path) -> str:
     return f"data:{mime};base64,{b64}"
 
 
-def require_api_key() -> str:
-    key = os.environ.get("LIQUID_API_KEY", "").strip()
+def resolve_provider(name: str) -> tuple[str, dict]:
+    """Sağlayıcıyı ve modelini çözer; `auto` ortamda hangi anahtar varsa onu seçer."""
+    if name == "auto":
+        if os.environ.get("LIQUID_API_KEY", "").strip():
+            name = "liquid"
+        elif os.environ.get("NACE_API_KEY", "").strip():
+            name = "nace"
+        else:
+            sys.exit(
+                "Hata: LIQUID_API_KEY ya da NACE_API_KEY ortam değişkeni tanımlı değil. "
+                "Örnek: export NACE_API_KEY='nace_sk_...'"
+            )
+    if name not in SAGLAYICILAR:
+        sys.exit(f"Hata: bilinmeyen sağlayıcı '{name}'. Seçenekler: {', '.join(SAGLAYICILAR)}")
+    return name, SAGLAYICILAR[name]
+
+
+def resolve_model(args: argparse.Namespace, provider: str) -> str:
+    """`--model` verilmediyse sağlayıcının varsayılanını seçer, modeli sağlayıcıya göre doğrular."""
+    model = (getattr(args, "model", None) or "").strip() or SAGLAYICILAR[provider]["varsayilan"]
+    allowed = SAGLAYICILAR[provider]["modeller"]
+    if model not in allowed:
+        sys.exit(f"Hata: {provider} için bilinmeyen model '{model}'. Seçenekler: {', '.join(allowed)}")
+    return model
+
+
+def require_api_key(provider: str) -> str:
+    env = SAGLAYICILAR[provider]["env"]
+    key = os.environ.get(env, "").strip()
     if not key:
-        sys.exit("Hata: LIQUID_API_KEY ortam değişkeni tanımlı değil. Örnek: export LIQUID_API_KEY='liquid_...'")
+        sys.exit(f"Hata: {env} ortam değişkeni tanımlı değil. Örnek: export {env}='...'")
     return key
 
 
-def call_d1(api_key: str, model: str, state: dict | str, questions: dict, images: list[str] | None = None) -> dict:
+def call_d1(
+    api_key: str, model: str, state: dict | str, questions: dict,
+    images: list[str] | None = None, api_url: str | None = None,
+) -> dict:
     payload: dict = {"model": model, "state": state, "questions": questions}
     if images:
         payload["images"] = images
+    if api_url is None:
+        api_url = next((info["url"] for info in SAGLAYICILAR.values() if model in info["modeller"]), SAGLAYICILAR["liquid"]["url"])
     req = urllib.request.Request(
-        API_URL,
+        api_url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         method="POST",
@@ -229,6 +275,8 @@ def classify_crop(kapsam: str, etiket: str, answers: dict) -> tuple[str, float]:
 
 
 def cmd_calibrate(args: argparse.Namespace) -> None:
+    provider, provider_info = resolve_provider(args.saglayici)
+    args.model = resolve_model(args, provider)
     img_path = Path(args.image)
     if not img_path.exists():
         sys.exit(f"Hata: Görüntü bulunamadı: {img_path}")
@@ -250,8 +298,8 @@ def cmd_calibrate(args: argparse.Namespace) -> None:
         print(f"[DRY-RUN] calibrate ({args.model}): 1 kırpıntı, ~{est_tok:,} token (~${est_tok * unit / 1e6:.6f})")
         return
 
-    api_key = require_api_key()
-    resp = call_d1(api_key, args.model, state, questions, images=[image_data_url(img_path)])
+    api_key = require_api_key(provider)
+    resp = call_d1(api_key, args.model, state, questions, images=[image_data_url(img_path)], api_url=provider_info["url"])
     ans = resp.get("answers", {})
     tok = resp.get("usage", {}).get("input_tokens", 0)
     p_true = ans.get("dogru_okuma", {}).get("noul", 0.0)
@@ -264,6 +312,8 @@ def cmd_calibrate(args: argparse.Namespace) -> None:
 
 
 def cmd_crops(args: argparse.Namespace) -> None:
+    provider, provider_info = resolve_provider(args.saglayici)
+    args.model = resolve_model(args, provider)
     csv_path = Path(args.csv)
     crops_dir = Path(args.crops_dir)
     out_json = Path(args.out_json)
@@ -323,7 +373,7 @@ def cmd_crops(args: argparse.Namespace) -> None:
         )
         return
 
-    api_key = require_api_key()
+    api_key = require_api_key(provider)
     results = list(reused)
     total_tok = 0
 
@@ -332,7 +382,7 @@ def cmd_crops(args: argparse.Namespace) -> None:
         kapsam = (row.get("kapsam") or "kayit").strip()
         etiket = (row.get("etiket") or "").strip()
         state, questions = build_crop_questions(row)
-        resp = call_d1(api_key, args.model, state, questions, images=[image_data_url(fpath)])
+        resp = call_d1(api_key, args.model, state, questions, images=[image_data_url(fpath)], api_url=provider_info["url"])
         ans = resp.get("answers", {})
         durum, skor = classify_crop(kapsam, etiket, ans)
         tok = resp.get("usage", {}).get("input_tokens", 0)
@@ -358,7 +408,7 @@ def cmd_crops(args: argparse.Namespace) -> None:
     results.sort(key=lambda r: ({"ONCELIKLI": 0, "GRI_BOLGE": 1, "RAKAM_VLM": 2, "UYUMLU": 3}.get(r["durum"], 9), r["skor"]))
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(
-        json.dumps({"model": args.model, "mode": args.mode, "toplam_input_token": total_tok, "sonuclar": results}, ensure_ascii=False, indent=2),
+        json.dumps({"saglayici": provider, "model": args.model, "mode": args.mode, "toplam_input_token": total_tok, "sonuclar": results}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
@@ -376,9 +426,9 @@ def cmd_crops(args: argparse.Namespace) -> None:
         md_path = Path(args.out_md)
         md_path.parent.mkdir(parents=True, exist_ok=True)
         lines = [
-            f"# d1.2 Kırpıntı Doğrulama Raporu (`{csv_path.stem}` — {args.mode})",
+            f"# Karar Modeli Kırpıntı Doğrulama Raporu (`{csv_path.stem}` — {args.mode})",
             "",
-            f"- **Model:** `{args.model}` | **Yeni:** {len(selected)} (+{len(reused)} önbellek) | **Token:** {total_tok:,} (~`${total_tok * unit / 1e6:.5f}`)",
+            f"- **Sağlayıcı:** `{provider}` | **Model:** `{args.model}` | **Yeni:** {len(selected)} (+{len(reused)} önbellek) | **Token:** {total_tok:,} (~`${total_tok * unit / 1e6:.5f}`)",
             f"- **Triyaj:** 🔴 Öncelikli: **{counts['ONCELIKLI']}** · ⚠️ Hane Uyuşmazı: **{len(hane_mismatches)}** · 🟡 Gri Bölge: **{counts['GRI_BOLGE']}** · 🔢 Rakam (VLM): **{counts['RAKAM_VLM']}** · 🟢 Uyumlu: **{counts['UYUMLU']}**",
             "",
         ]
@@ -433,6 +483,8 @@ def summarize_record(row: dict, households: dict) -> dict:
 
 
 def cmd_match(args: argparse.Namespace) -> None:
+    provider, provider_info = resolve_provider(args.saglayici)
+    args.model = resolve_model(args, provider)
     idx_path = Path(args.index_csv)
     if not idx_path.exists():
         sys.exit(f"Hata: Kişi dizini CSV bulunamadı: {idx_path}")
@@ -481,7 +533,7 @@ def cmd_match(args: argparse.Namespace) -> None:
         )
         return
 
-    api_key = require_api_key()
+    api_key = require_api_key(provider)
     questions = {
         "ayni_kisi": {
             "type": "noul",
@@ -518,7 +570,7 @@ def cmd_match(args: argparse.Namespace) -> None:
             "record_1": summarize_record(r1, households),
             "record_2": summarize_record(r2, households),
         }
-        resp = call_d1(api_key, args.model, state, questions)
+        resp = call_d1(api_key, args.model, state, questions, api_url=provider_info["url"])
         tok = resp.get("usage", {}).get("input_tokens", 0)
         return {
             "kayit_1": r1["kayit_id"],
@@ -541,7 +593,7 @@ def cmd_match(args: argparse.Namespace) -> None:
     out_json = Path(args.out_json)
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(
-        json.dumps({"model": args.model, "doc1": args.doc1, "doc2": args.doc2, "toplam_input_token": total_tok, "sonuclar": results}, ensure_ascii=False, indent=2),
+        json.dumps({"saglayici": provider, "model": args.model, "doc1": args.doc1, "doc2": args.doc2, "toplam_input_token": total_tok, "sonuclar": results}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
@@ -549,9 +601,9 @@ def cmd_match(args: argparse.Namespace) -> None:
         md_path = Path(args.out_md)
         md_path.parent.mkdir(parents=True, exist_ok=True)
         lines = [
-            f"# d1.2 Çapraz Defter Eşleştirme ({args.doc1} ↔ {args.doc2})",
+            f"# Karar Modeli Çapraz Defter Eşleştirme ({args.doc1} ↔ {args.doc2})",
             "",
-            f"- **Model:** `{args.model}` | **Çift:** {len(results)} | **Token:** {total_tok:,} (~`${total_tok * unit / 1e6:.5f}`)",
+            f"- **Sağlayıcı:** `{provider}` | **Model:** `{args.model}` | **Çift:** {len(results)} | **Token:** {total_tok:,} (~`${total_tok * unit / 1e6:.5f}`)",
             "",
             "| Kayıt 1 | Kayıt 2 | Aynı Kişi | Aynı Aile | İlişki | Yaş Uyumu |",
             "|---|---|---:|---:|---|---:|",
@@ -571,7 +623,7 @@ def cmd_match(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="İsteğe bağlı Liquid AI d1.2-ultra görsel kırpıntı doğrulama ve hane-bağlamlı eşleştirme aracı."
+        description="İsteğe bağlı System One karar modeli (Liquid AI d1.2-ultra / Nace Drex Max v2.5) görsel kırpıntı doğrulama ve hane-bağlamlı eşleştirme aracı."
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -579,7 +631,8 @@ def main() -> None:
     p_cal.add_argument("--image", required=True, help="Test edilecek kırpıntı görseli (.jpg/.png)")
     p_cal.add_argument("--true-reading", required=True, help="Bilinen doğru Osmanlıca/Türkçe okuma")
     p_cal.add_argument("--false-reading", required=True, help="Bilinen yanlış (çeldirici) okuma")
-    p_cal.add_argument("--model", default="d1.2-ultra", choices=["d1.2-ultra", "d1.2"])
+    p_cal.add_argument("--saglayici", default="auto", choices=["auto", "liquid", "nace"], help="auto: ortamda LIQUID_API_KEY ya da NACE_API_KEY hangisi varsa")
+    p_cal.add_argument("--model", default=None, help="Varsayılan: sağlayıcıya göre d1.2-ultra (liquid) / drex-max-v2.5 (nace)")
     p_cal.add_argument("--dry-run", action="store_true", help="API çağırmadan maliyet tahmini göster")
     p_cal.set_defaults(func=cmd_calibrate)
 
@@ -593,7 +646,8 @@ def main() -> None:
     p_crp.add_argument("--only-new", action="store_true", help="Önceki JSON'da aynı okumayla taranmış kırpıntıları atla")
     p_crp.add_argument("--limit", type=int, default=200)
     p_crp.add_argument("--workers", type=int, default=6)
-    p_crp.add_argument("--model", default="d1.2-ultra", choices=["d1.2-ultra", "d1.2"])
+    p_crp.add_argument("--saglayici", default="auto", choices=["auto", "liquid", "nace"], help="auto: ortamda LIQUID_API_KEY ya da NACE_API_KEY hangisi varsa")
+    p_crp.add_argument("--model", default=None, help="Varsayılan: sağlayıcıya göre d1.2-ultra (liquid) / drex-max-v2.5 (nace)")
     p_crp.add_argument("--dry-run", action="store_true", help="API çağırmadan token/maliyet tahmini göster")
     p_crp.set_defaults(func=cmd_crops)
 
@@ -607,7 +661,8 @@ def main() -> None:
     p_mat.add_argument("--out-md", default="", help="İsteğe bağlı Markdown rapor yolu")
     p_mat.add_argument("--limit", type=int, default=100)
     p_mat.add_argument("--workers", type=int, default=6)
-    p_mat.add_argument("--model", default="d1.2-ultra", choices=["d1.2-ultra", "d1.2"])
+    p_mat.add_argument("--saglayici", default="auto", choices=["auto", "liquid", "nace"], help="auto: ortamda LIQUID_API_KEY ya da NACE_API_KEY hangisi varsa")
+    p_mat.add_argument("--model", default=None, help="Varsayılan: sağlayıcıya göre d1.2-ultra (liquid) / drex-max-v2.5 (nace)")
     p_mat.add_argument("--dry-run", action="store_true", help="API çağırmadan token/maliyet tahmini göster")
     p_mat.set_defaults(func=cmd_match)
 
